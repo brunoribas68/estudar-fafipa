@@ -16,6 +16,13 @@
      o app entra direto na trilha dela — só pede o nome de novo se for a
      primeira vez, se o navegador foi limpo, ou se a pessoa clicar em
      "⚙️ Trocar" pra trocar/criar outro perfil.
+   - Pra levar progresso de um navegador/computador pra outro (ex.: duas
+     pessoas estudando, cada uma no seu aparelho), cada pessoa exporta só o
+     PRÓPRIO progresso como um arquivo .json pequeno (ex.: progresso-bruno.json)
+     e sobe no git/GitHub — como é um arquivo por pessoa, nunca dá conflito
+     de merge (cada um só toca no próprio arquivo). A outra pessoa dá um git
+     pull e importa esse .json; ele só atualiza/cria aquela pessoa no banco,
+     sem apagar ninguém mais que já esteja salvo ali.
    - app.js inteiro agora está dentro de uma função startApp(), que só é
      chamada por aqui, depois que a pessoa certa já foi carregada. */
 
@@ -40,9 +47,19 @@
     return btoa(bin);
   }
 
+  let avisouFalhaSalvar = false;
   function persistDb(){
-    try{ localStorage.setItem(LS_DB_KEY, bytesToB64(db.export())); }
-    catch(e){ /* ignore — segue funcionando só na memória desta sessão */ }
+    try{
+      localStorage.setItem(LS_DB_KEY, bytesToB64(db.export()));
+    }catch(e){
+      // localStorage indisponível/bloqueado ou sem espaço — avisa uma vez só,
+      // pra não incomodar a cada ação, mas garante que a pessoa saiba que o
+      // progresso não está sendo salvo entre sessões.
+      if(!avisouFalhaSalvar){
+        avisouFalhaSalvar = true;
+        alert("Não consegui salvar seu progresso neste navegador (" + e.message + "). Use \"⬇️ Exportar backup\" ao terminar de estudar para não perder nada.");
+      }
+    }
   }
 
   function ensureSchema(){
@@ -57,6 +74,14 @@
   function listPessoas(){
     const res = db.exec("SELECT nome FROM pessoas ORDER BY atualizado_em DESC");
     return res.length ? res[0].values.map(r=>r[0]) : [];
+  }
+
+  // Acha o nome já cadastrado que corresponde a "nome" ignorando maiúsculas/
+  // minúsculas e espaços nas pontas (ex.: digitar "bruno" ou "Bruno " deve
+  // achar o perfil já existente "Bruno" em vez de criar um novo do zero).
+  function findExistingName(nome){
+    const alvo = nome.trim().toLowerCase();
+    return listPessoas().find(n => n.trim().toLowerCase() === alvo) || null;
   }
 
   function defaultStore(){
@@ -134,6 +159,7 @@
     selectPerson(nome){
       nome = (nome||"").trim();
       if(!nome) return;
+      nome = findExistingName(nome) || nome; // reusa o perfil já existente, se houver
       const switching = window.__FAFIPA_STARTED__ && nome !== currentPerson;
       activate(nome);
       if(!window.__FAFIPA_STARTED__){
@@ -145,32 +171,44 @@
         location.reload();
       }
     },
-    exportDb(){
-      persistDb();
-      const blob = new Blob([db.export()], {type:"application/x-sqlite3"});
+    exportPersonJSON(){
+      if(!currentPerson){ alert("Escolha uma pessoa antes de exportar."); return; }
+      const payload = {
+        nome: currentPerson,
+        store: currentStore,
+        exportado_em: new Date().toISOString(),
+      };
+      const slug = currentPerson.trim().toLowerCase()
+        .replace(/[^a-z0-9áàâãéèêíïóôõöúçñ\s-]/g,"")
+        .replace(/\s+/g,"-");
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {type:"application/json"});
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "estudos-fafipa.db";
+      a.download = "progresso-"+slug+".json";
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     },
-    importDb(file){
+    importPersonJSON(file){
       const reader = new FileReader();
       reader.onload = function(){
-        try{
-          db = new SQL.Database(new Uint8Array(reader.result));
-          ensureSchema();
-          persistDb();
-          alert("Backup importado! A página vai recarregar.");
-          location.reload();
-        }catch(e){
-          alert("Não consegui ler esse arquivo como backup válido: "+e.message);
+        let payload;
+        try{ payload = JSON.parse(reader.result); }
+        catch(e){ alert("Não consegui ler esse arquivo como progresso válido: "+e.message); return; }
+        if(!payload || typeof payload.nome !== "string" || !payload.nome.trim() || !payload.store){
+          alert("Esse arquivo não parece ser um progresso exportado pelo app.");
+          return;
         }
+        const nome = findExistingName(payload.nome) || payload.nome.trim();
+        upsertStoreFor(nome, payload.store); // só cria/atualiza essa pessoa, não toca nas outras
+        if(nome === currentPerson) currentStore = payload.store;
+        renderGateList();
+        alert(`Progresso de "${nome}" importado!`+(nome===currentPerson ? " A página vai recarregar." : ""));
+        if(nome === currentPerson) location.reload();
       };
-      reader.readAsArrayBuffer(file);
+      reader.readAsText(file);
     }
   };
 
@@ -183,10 +221,10 @@
       if(e.key==="Enter"){ e.preventDefault(); document.getElementById("person-gate-enter").click(); }
     });
     document.getElementById("person-switch-btn").addEventListener("click", showGate);
-    document.getElementById("person-export-btn").addEventListener("click", ()=> window.FAFIPA_DB.exportDb());
+    document.getElementById("person-export-btn").addEventListener("click", ()=> window.FAFIPA_DB.exportPersonJSON());
     document.getElementById("person-import-input").addEventListener("change", (e)=>{
       const f = e.target.files[0];
-      if(f) window.FAFIPA_DB.importDb(f);
+      if(f) window.FAFIPA_DB.importPersonJSON(f);
     });
   }
 
@@ -199,7 +237,11 @@
       statusEl.textContent = "Não consegui carregar o banco de dados local — o progresso não vai ser salvo nesta sessão.";
       return;
     }
-    const savedB64 = localStorage.getItem(LS_DB_KEY);
+
+    let savedB64 = null, storageBlocked = false;
+    try{ savedB64 = localStorage.getItem(LS_DB_KEY); }
+    catch(e){ storageBlocked = true; }
+
     if(savedB64){
       try{ db = new SQL.Database(b64ToBytes(savedB64)); }
       catch(e){ db = new SQL.Database(); }
@@ -207,11 +249,22 @@
       db = new SQL.Database();
     }
     ensureSchema();
-    statusEl.textContent = "";
 
-    const lastPerson = localStorage.getItem(LS_PERSON_KEY);
     const known = listPessoas();
     renderGateList();
+
+    if(storageBlocked){
+      // o navegador bloqueou localStorage (ex.: modo privado/restrições de
+      // privacidade) — o app funciona, mas nada vai ficar salvo ao fechar.
+      statusEl.textContent = "⚠️ Seu navegador está bloqueando o salvamento local — o progresso não vai persistir ao fechar a página. Exporte um backup ao terminar.";
+    } else {
+      statusEl.textContent = known.length
+        ? `${known.length} perfil${known.length>1?'s':''} salvo${known.length>1?'s':''} neste navegador.`
+        : "";
+    }
+
+    let lastPerson = null;
+    try{ lastPerson = localStorage.getItem(LS_PERSON_KEY); }catch(e){ /* ignore */ }
     if(lastPerson && known.includes(lastPerson)){
       activate(lastPerson);
       window.__FAFIPA_STARTED__ = true;
